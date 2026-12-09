@@ -23,8 +23,8 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyTitle("RayScreen")]
 [assembly: System.Reflection.AssemblyProduct("RayScreen")]
 [assembly: System.Reflection.AssemblyDescription("任务运行期间阻止系统休眠，显示器照常关闭")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.1.0.0")]
 
 static class Native
 {
@@ -420,7 +420,7 @@ static class Blanker
 #if CLI
 static class Cli
 {
-    const string Version = "RayScreen 1.0.0";
+    const string Version = "RayScreen 1.1.0";
 
     static void Line(string s)
     {
@@ -431,11 +431,15 @@ static class Cli
     {
         Line(Version + " — 跑任务时只关屏、不休眠");
         Line("");
-        Line("用法：");
+        Line("用法（需要管理员权限，请在管理员终端里运行）：");
         Line("  RayScreen-cli.exe -- <命令>               守护 + 执行命令，命令结束后自动恢复");
         Line("  RayScreen-cli.exe --screen-off -- <命令>  同上，并在开始时立即让屏幕变黑");
         Line("  RayScreen-cli.exe                         只守护，按 Ctrl+C 结束");
-        Line("  RayScreen-cli.exe --selftest              自检：打印电源请求状态");
+        Line("  RayScreen-cli.exe --screen-on             强制点亮内屏（异常退出后抢救）");
+        Line("  RayScreen-cli.exe --selftest              自检：电源请求 / 显示输出 / 虚拟屏");
+        Line("  RayScreen-cli.exe --vdd-info              查看内嵌驱动与虚拟显示器状态");
+        Line("  RayScreen-cli.exe --install-vdd           安装虚拟显示器（首次运行会自动做）");
+        Line("  RayScreen-cli.exe --uninstall             移除驱动/设备/配置（exe 请手动删）");
         Line("");
         Line("示例：");
         Line("  RayScreen-cli.exe --screen-off -- ffmpeg -i in.mp4 out.mkv");
@@ -512,6 +516,9 @@ static class Cli
         bool screenOn = false;
         bool selfTest = false;
         bool help = false;
+        bool vddInstall = false;
+        bool vddUninstall = false;
+        bool vddInfo = false;
         string command = null;
 
         // 命令部分按原始命令行切分，避免参数里的引号被拆坏。
@@ -533,12 +540,37 @@ static class Cli
             if (a == "--screen-off" || a == "-s") screenOff = true;
             else if (a == "--screen-on" || a == "-o") screenOn = true;
             else if (a == "--selftest") selfTest = true;
+            else if (a == "--install-vdd") vddInstall = true;
+            else if (a == "--uninstall") vddUninstall = true;
+            else if (a == "--vdd-info") vddInfo = true;
             else if (a == "--help" || a == "-h" || a == "/?") help = true;
         }
 
         if (help)
         {
             PrintUsage();
+            return 0;
+        }
+
+        if (vddInstall)
+        {
+            string msg;
+            bool ok = Vdd.Install(out msg);
+            Line(msg);
+            return ok ? 0 : 6;
+        }
+
+        if (vddUninstall)
+        {
+            string msg;
+            bool ok = Vdd.Uninstall(out msg);
+            Line(msg);
+            return ok ? 0 : 6;
+        }
+
+        if (vddInfo)
+        {
+            Line(Vdd.Describe());
             return 0;
         }
 
@@ -582,6 +614,7 @@ static class Cli
         Line("    系统保活 ES_SYSTEM_REQUIRED  : " + (systemRequired ? "已生效 ✓" : "未生效 ✗"));
         Line("    屏幕常亮 ES_DISPLAY_REQUIRED : " + (displayRequired ? "已生效 ✓ 系统不会进连接待机" : "未生效 ✗"));
         Line("    亮度控制（WMI）              : " + (Brightness.Get() >= 0 ? "可用 ✓ 可把背光压到 0" : "不可用 · 只靠全黑遮罩"));
+        Line("    虚拟显示器（VDD）            : " + (Vdd.Installed ? "已安装 ✓ 可切虚拟屏（内屏真断电）" : "未安装 · 回退黑屏遮罩"));
         Line("    连接待机（S0）               : " + (Power.ConnectedStandbyDisabled()
             ? "已在注册表禁用（重启后生效）· 关屏只灭背光" : "仍启用 · 关屏会连带进待机"));
         Line("  说明: ES_CONTINUOUS 是调用控制位，不出现在系统状态里；线程存活期间请求一直有效。");
@@ -604,6 +637,14 @@ static class Cli
             Line("[!] “--” 后面没有命令。");
             PrintUsage();
             return 2;
+        }
+
+        if (screenOff && !Vdd.Installed)
+        {
+            Line("首次使用：正在安装虚拟显示器驱动（一次性）…");
+            string imsg;
+            if (Vdd.Install(out imsg)) Line("  " + imsg);
+            else Line("  [!] " + imsg + "（将回退黑屏遮罩）");
         }
 
         if (!Power.KeepAwake())
@@ -704,11 +745,40 @@ static class Cli
 static class Program
 {
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
         try { Native.SetProcessDPIAware(); } catch { }
+
+        if (args.Length > 0 && (args[0] == "--install-vdd" || args[0] == "--uninstall"))
+        {
+            string msg;
+            bool ok;
+            if (args[0] == "--uninstall") ok = Vdd.Uninstall(out msg);
+            else ok = Vdd.Install(out msg);
+            MessageBox.Show(msg, "RayScreen", MessageBoxButtons.OK,
+                ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            return;
+        }
+
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+
+        if (!Vdd.Installed)
+        {
+            DialogResult r = MessageBox.Show(
+                "首次运行需要安装「虚拟显示器」驱动（约 300 KB，来自本程序自身，一次性）。\n\n" +
+                "装好后，守护期间可以把桌面切到虚拟屏，让物理内屏真正断电，而系统保持全速运行。\n\n" +
+                "现在安装吗？（选「否」将回退到黑屏遮罩模式）",
+                "RayScreen 首次运行", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (r == DialogResult.Yes)
+            {
+                string msg;
+                if (!Vdd.Install(out msg))
+                    MessageBox.Show("虚拟显示器安装失败，将回退到黑屏遮罩模式。\n\n" + msg,
+                        "RayScreen", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
         Application.Run(new MainForm());
     }
 }
